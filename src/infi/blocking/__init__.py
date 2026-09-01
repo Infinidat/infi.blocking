@@ -24,11 +24,8 @@ def tempdir_context():
 
 @contextlib.contextmanager
 def server_context(gevent_friendly=False):
-    if gevent_friendly:
-        from .gevent_rpc import Server
-    else:
-        from .rpc import Server
-    server = Server()
+    from .worker_process import get_rpc
+    server = get_rpc(gevent_friendly).Server()
     server.start()
     try:
         yield server

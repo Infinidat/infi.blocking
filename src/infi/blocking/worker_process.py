@@ -6,10 +6,25 @@ import contextlib
 logger = logging.getLogger(__name__)
 
 def get_rpc(gevent_friendly):
+    """Return the RPC transport module for the requested mode.
+
+    If the caller asks for the gevent transport and it is not installed, this function
+    returns the thread transport instead.
+    """
     if gevent_friendly:
-        from infi.blocking import gevent_rpc as rpc
-    else:
-        from infi.blocking import rpc
+        try:
+            from infi.blocking import gevent_rpc as rpc
+        except ImportError:
+            # why: mprpc is an optional extra since the gevent transport became opt-in. A caller
+            # that asks for it on an installation without mprpc must keep working, but it must
+            # also learn what happened, because under gevent without patch_all() the thread
+            # transport uses OS threads and can block the hub.
+            logger.warning("The gevent RPC transport is not available. "
+                           "The thread transport is used instead. "
+                           "To keep the gevent transport, install infi.blocking[gevent_rpc].")
+        else:
+            return rpc
+    from infi.blocking import rpc
     return rpc
 
 

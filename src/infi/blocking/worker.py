@@ -49,6 +49,10 @@ class Worker(object):
                 self.logging_port = logging.root.handlers[-1].get_client().get_port()
 
         rpc = get_rpc(gevent_friendly)
+        # why: the child is a fresh interpreter that calls get_rpc() again. Pass it the transport
+        # this process resolved, or a fallback that fires on one side only leaves the two ends
+        # speaking different protocols.
+        self.gevent_friendly = rpc.GEVENT_FRIENDLY
         self.client_class, self.timeout_exceptions = rpc.Client, rpc.timeout_exceptions
 
     @contextlib.contextmanager
