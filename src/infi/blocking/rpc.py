@@ -1,4 +1,5 @@
 import threading
+import socket
 import pickle
 import sys
 import logging
@@ -123,4 +124,8 @@ class Client(msgpackrpc.Client):
         return self._port
 
 
-timeout_exceptions = (msgpackrpc.error.TimeoutError, )
+# why: gevent_rpc lists socket.timeout and IOError too, and worker.call() re-raises anything
+# outside this tuple as itself while worker.shutdown() swallows only what is inside it. A narrower
+# tuple here turns a reset connection or a killed worker into an unhandled OSError for a caller
+# that expects Timeout. gevent.Timeout stays out, because this module must import without gevent.
+timeout_exceptions = (msgpackrpc.error.TimeoutError, socket.timeout, IOError)

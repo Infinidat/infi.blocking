@@ -171,6 +171,15 @@ class TransportSelectionTestCase(unittest.TestCase):
         self.assertTrue(transport.GEVENT_FRIENDLY)
         self.assertEqual(warnings_logged, [])
 
+    def test_thread_transport_reports_the_same_errors_as_a_timeout(self):
+        # why: the thread transport used to be unreachable, so its narrower timeout tuple never
+        # showed. It is the default now, and a caller that catches Timeout must keep working.
+        import socket
+        from infi.blocking import rpc
+        for exception_class in (socket.timeout, IOError):
+            self.assertTrue(issubclass(exception_class, rpc.timeout_exceptions),
+                            "%s does not become a Timeout" % exception_class.__name__)
+
     def test_worker_records_the_transport_it_resolved(self):
         # why: the child calls get_rpc() again in a fresh interpreter. If the parent falls back
         # and still tells the child True, the two ends speak different protocols.
