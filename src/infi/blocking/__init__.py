@@ -24,11 +24,8 @@ def tempdir_context():
 
 @contextlib.contextmanager
 def server_context(gevent_friendly=False):
-    if gevent_friendly:
-        from .gevent_rpc import Server
-    else:
-        from .rpc import Server
-    server = Server()
+    from .worker_process import get_rpc
+    server = get_rpc(gevent_friendly).Server()
     server.start()
     try:
         yield server
@@ -37,9 +34,15 @@ def server_context(gevent_friendly=False):
 
 
 @contextlib.contextmanager
-def worker_context(server, tempdir, timeout=10, gevent_friendly=False):
+def worker_context(server, tempdir, timeout=10, gevent_friendly=False, patch_gevent=None):
+    """Start a worker process and shut it down when the block ends.
+
+    Set patch_gevent to a dict of gevent.monkey.patch_all keyword arguments to make the
+    worker patch gevent on its main thread before it accepts work. Leave it as None if
+    the worker must not use gevent.
+    """
     from .worker import Worker, Timeout
-    worker = Worker(server, tempdir, gevent_friendly=gevent_friendly)
+    worker = Worker(server, tempdir, gevent_friendly=gevent_friendly, patch_gevent=patch_gevent)
     worker.start()
     try:
         server.wait_for_worker(timeout)
