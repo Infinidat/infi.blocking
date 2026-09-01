@@ -10,6 +10,8 @@ import functools
 
 logger = logging.getLogger(__name__)
 
+GEVENT_FRIENDLY = False
+
 class Base(object):
     def __init__(self):
         self._server = msgpackrpc.Server(self)

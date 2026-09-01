@@ -10,6 +10,8 @@ from infi.blocking import rpc
 
 logger = logging.getLogger(__name__)
 
+GEVENT_FRIENDLY = True
+
 class Base(mprpc.RPCServer):
     def __init__(self):
         super(Base, self).__init__()
