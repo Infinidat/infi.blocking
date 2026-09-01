@@ -22,11 +22,12 @@ logging_port = {logging_port!r}
 gevent_friendly = {gevent_friendly!r}
 tempdir = {tempdir!r}
 worker_id = {worker_id!r}
+patch_gevent = {patch_gevent!r}
 
 
 from infi.blocking.worker_process import main
 
-main(server_port, logging_port, gevent_friendly, tempdir, worker_id)
+main(server_port, logging_port, gevent_friendly, tempdir, worker_id, patch_gevent)
 """
 
 
@@ -35,11 +36,12 @@ class Timeout(Exception):
 
 
 class Worker(object):
-    def __init__(self, server, tempdir, gevent_friendly):
+    def __init__(self, server, tempdir, gevent_friendly, patch_gevent=None):
         from .worker_process import get_rpc
         self.server = server
         self.tempdir = tempdir
         self.gevent_friendly = gevent_friendly
+        self.patch_gevent = patch_gevent
         self._result = None
         self._id = os.path.basename(tempdir)
         self.logging_port = self.server.get_port()
@@ -49,6 +51,10 @@ class Worker(object):
                 self.logging_port = logging.root.handlers[-1].get_client().get_port()
 
         rpc = get_rpc(gevent_friendly)
+        # why: the child is a fresh interpreter that calls get_rpc() again. Pass it the transport
+        # this process resolved, or a fallback that fires on one side only leaves the two ends
+        # speaking different protocols.
+        self.gevent_friendly = rpc.GEVENT_FRIENDLY
         self.client_class, self.timeout_exceptions = rpc.Client, rpc.timeout_exceptions
 
     @contextlib.contextmanager
@@ -106,6 +112,7 @@ class Worker(object):
         with open(script, 'w') as fd:
             kwargs = dict(path=sys_path, server_port=self.server.get_port(),
                           gevent_friendly=self.gevent_friendly,
+                          patch_gevent=self.patch_gevent,
                           worker_id=self._id,
                           tempdir=self.tempdir, logging_port=self.logging_port)
             fd.write(SCRIPT.format(**kwargs))
