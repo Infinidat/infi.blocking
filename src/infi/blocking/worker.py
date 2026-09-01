@@ -4,7 +4,6 @@ import sys
 import logging
 import types
 import tblib
-import six
 import contextlib
 import uuid
 
@@ -73,15 +72,14 @@ class Worker(object):
                 response = child.call(call_method, *call_args)
                 result = pickle.loads(response)
             except self.timeout_exceptions:
-                six.reraise(Timeout, Timeout(), sys.exc_info()[2])
+                raise Timeout().with_traceback(sys.exc_info()[2])
             except:
                 logger.exception("caught unhandled rpc exception")
                 raise
             logger.debug("got {!r}".format(result))
             if result['code'] == 'error':
-                _type, value, tb = result['result']
-                exc_info = _type, value, tb.as_traceback()
-                six.reraise(*exc_info)
+                _, value, tb = result['result']
+                raise value.with_traceback(tb.as_traceback())
             return result['result']
 
     def run(self, target, args=None, kwargs=None, timeout=None):
