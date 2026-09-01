@@ -2,6 +2,8 @@ import unittest
 import logging
 import time
 import os
+import sys
+import contextlib
 
 from infi.blocking import make_blocking, Timeout
 
@@ -75,3 +77,118 @@ class TestCase(unittest.TestCase, Mixin):
 
 class GeventTestCase(unittest.TestCase, Mixin):
     gevent_friendly = True
+
+
+@contextlib.contextmanager
+def mprpc_hidden():
+    """Make `import mprpc` fail, so the fallback in get_rpc() runs.
+
+    A None entry in sys.modules makes the import raise ImportError. The gevent transport must
+    also leave sys.modules and the parent package. `from infi.blocking import gevent_rpc` reads
+    the attribute on the parent package first, so a stale attribute hides an absent mprpc and
+    the test passes for the wrong reason.
+    """
+    import infi.blocking
+    saved = dict((name, sys.modules.get(name))
+                 for name in ('mprpc', 'infi.blocking.gevent_rpc'))
+    saved_attribute = getattr(infi.blocking, 'gevent_rpc', None)
+    sys.modules.pop('infi.blocking.gevent_rpc', None)
+    if saved_attribute is not None:
+        delattr(infi.blocking, 'gevent_rpc')
+    sys.modules['mprpc'] = None
+    try:
+        yield
+    finally:
+        for name, module in saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+        if saved_attribute is not None:
+            setattr(infi.blocking, 'gevent_rpc', saved_attribute)
+
+
+@contextlib.contextmanager
+def captured_warnings(logger_name='infi.blocking.worker_process'):
+    """Collect the WARNING records that one logger emits inside the block."""
+    records = []
+
+    class Collector(logging.Handler):
+        def emit(self, record):
+            records.append(record)
+
+    logger = logging.getLogger(logger_name)
+    handler = Collector(level=logging.WARNING)
+    saved_level = logger.level
+    logger.setLevel(logging.DEBUG)
+    logger.addHandler(handler)
+    try:
+        yield records
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(saved_level)
+
+
+class FakeServer(object):
+    """Enough of a server for Worker.__init__. It never starts a process."""
+
+    def get_port(self):
+        return 0
+
+
+class TransportSelectionTestCase(unittest.TestCase):
+    """The dev tree always installs mprpc, so these tests remove it on purpose."""
+
+    def test_falls_back_to_thread_transport_when_mprpc_is_absent(self):
+        from infi.blocking import rpc
+        from infi.blocking.worker_process import get_rpc
+        with mprpc_hidden():
+            with captured_warnings() as warnings_logged:
+                transport = get_rpc(True)
+        self.assertIs(transport, rpc)
+        self.assertFalse(transport.GEVENT_FRIENDLY)
+        self.assertEqual(len(warnings_logged), 1)
+        self.assertIn('gevent_rpc', warnings_logged[0].getMessage())
+
+    def test_thread_transport_does_not_warn(self):
+        from infi.blocking import rpc
+        from infi.blocking.worker_process import get_rpc
+        with mprpc_hidden():
+            with captured_warnings() as warnings_logged:
+                transport = get_rpc(False)
+        self.assertIs(transport, rpc)
+        self.assertEqual(warnings_logged, [])
+
+    def test_gevent_transport_wins_when_mprpc_is_present(self):
+        try:
+            from infi.blocking import gevent_rpc
+        except ImportError:
+            raise unittest.SkipTest("mprpc is not installed")
+        from infi.blocking.worker_process import get_rpc
+        with captured_warnings() as warnings_logged:
+            transport = get_rpc(True)
+        self.assertIs(transport, gevent_rpc)
+        self.assertTrue(transport.GEVENT_FRIENDLY)
+        self.assertEqual(warnings_logged, [])
+
+    def test_worker_records_the_transport_it_resolved(self):
+        # why: the child calls get_rpc() again in a fresh interpreter. If the parent falls back
+        # and still tells the child True, the two ends speak different protocols.
+        from infi.blocking.worker import Worker
+        with mprpc_hidden():
+            worker = Worker(FakeServer(), '/tmp', gevent_friendly=True)
+        self.assertFalse(worker.gevent_friendly)
+
+
+class PatchGeventTestCase(unittest.TestCase):
+    def test_worker_patches_gevent_on_its_main_thread(self):
+        try:
+            import gevent  # noqa
+        except ImportError:
+            raise unittest.SkipTest("gevent is not installed")
+        from infi.blocking import server_context, tempdir_context, worker_context
+        patch_kwargs = dict(subprocess=False, os=False, signal=False)
+        with server_context() as server:
+            with tempdir_context() as tempdir:
+                with worker_context(server, tempdir, patch_gevent=patch_kwargs) as worker:
+                    self.assertEqual(worker.run(hello_world, (), {}, timeout=60), 'hello world')
