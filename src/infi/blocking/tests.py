@@ -1,34 +1,83 @@
-import unittest
-import logging
-import time
-import os
-import sys
 import contextlib
+import logging
+import os
+import pickle
+import sys
+import time
+import unittest
+from multiprocessing import AuthenticationError
 
-from infi.blocking import make_blocking, Timeout
+import gevent
+
+from infi.blocking import (
+    blocking_context,
+    make_blocking,
+    server_context,
+    tempdir_context,
+    worker_context,
+    Timeout,
+)
+from infi.blocking.gevent_rpc import Client as GeventClient
+from infi.blocking.rpc import ChildServerMixin
+from infi.blocking.transport import Client, RemoteCallError, Server
+from infi.blocking.worker import Worker
+
 
 def hello_world():
     return 'hello world'
 
+
+def echo(value):
+    return value
+
+
 def fail():
     raise RuntimeError("epic fail")
+
 
 def sleep(n):
     time.sleep(n)
 
+
 def suicide():
     os.kill(os.getpid(), 9)
+
 
 def log_exception():
     try:
         raise NotImplementedError()
-    except:
+    except Exception:
         logging.getLogger(__name__).exception("what")
+
 
 def nested(level, gevent_friendly):
     if level:
         return make_blocking(nested, gevent_friendly=gevent_friendly)(level-1, gevent_friendly)
     return gevent_friendly
+
+
+WORKER_GEVENT_PATCH = dict(subprocess=False, os=False, signal=False)
+
+
+def run_nested_worker_after_gevent_patch():
+    return make_blocking(echo, gevent_friendly=True)("nested")
+
+
+def gevent_is_patched():
+    from gevent.monkey import is_module_patched
+    return is_module_patched("socket") and is_module_patched("threading")
+
+
+def run_gevent_subprocess():
+    from gevent import subprocess
+
+    process = subprocess.Popen(
+        [sys.executable, "-c", "print('child-ok')"],
+        stdout=subprocess.PIPE,
+    )
+    stdout, _ = process.communicate()
+    return process.returncode, stdout.strip()
+
 
 class MyObject(object):
     def test(self):
@@ -45,7 +94,6 @@ class Mixin(object):
         func = make_blocking(fail, gevent_friendly=self.gevent_friendly)
         with self.assertRaises(RuntimeError):
             func()
-
 
     def test_timeout(self):
         func = make_blocking(sleep, timeout=0.1, gevent_friendly=self.gevent_friendly)
@@ -78,117 +126,127 @@ class TestCase(unittest.TestCase, Mixin):
 class GeventTestCase(unittest.TestCase, Mixin):
     gevent_friendly = True
 
-
-@contextlib.contextmanager
-def mprpc_hidden():
-    """Make `import mprpc` fail, so the fallback in get_rpc() runs.
-
-    A None entry in sys.modules makes the import raise ImportError. The gevent transport must
-    also leave sys.modules and the parent package. `from infi.blocking import gevent_rpc` reads
-    the attribute on the parent package first, so a stale attribute hides an absent mprpc and
-    the test passes for the wrong reason.
-    """
-    import infi.blocking
-    saved = dict((name, sys.modules.get(name))
-                 for name in ('mprpc', 'infi.blocking.gevent_rpc'))
-    saved_attribute = getattr(infi.blocking, 'gevent_rpc', None)
-    sys.modules.pop('infi.blocking.gevent_rpc', None)
-    if saved_attribute is not None:
-        delattr(infi.blocking, 'gevent_rpc')
-    sys.modules['mprpc'] = None
-    try:
-        yield
-    finally:
-        for name, module in saved.items():
-            if module is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = module
-        if saved_attribute is not None:
-            setattr(infi.blocking, 'gevent_rpc', saved_attribute)
-
-
-@contextlib.contextmanager
-def captured_warnings(logger_name='infi.blocking.worker_process'):
-    """Collect the WARNING records that one logger emits inside the block."""
-    records = []
-
-    class Collector(logging.Handler):
-        def emit(self, record):
-            records.append(record)
-
-    logger = logging.getLogger(logger_name)
-    handler = Collector(level=logging.WARNING)
-    saved_level = logger.level
-    logger.setLevel(logging.DEBUG)
-    logger.addHandler(handler)
-    try:
-        yield records
-    finally:
-        logger.removeHandler(handler)
-        logger.setLevel(saved_level)
-
-
-class FakeServer(object):
-    """Enough of a server for Worker.__init__. It never starts a process."""
-
-    def get_port(self):
-        return 0
-
-
-class TransportSelectionTestCase(unittest.TestCase):
-    """The dev tree always installs mprpc, so these tests remove it on purpose."""
-
-    def test_falls_back_to_thread_transport_when_mprpc_is_absent(self):
-        from infi.blocking import rpc
-        from infi.blocking.worker_process import get_rpc
-        with mprpc_hidden():
-            with captured_warnings() as warnings_logged:
-                transport = get_rpc(True)
-        self.assertIs(transport, rpc)
-        self.assertFalse(transport.GEVENT_FRIENDLY)
-        self.assertEqual(len(warnings_logged), 1)
-        self.assertIn('gevent_rpc', warnings_logged[0].getMessage())
-
-    def test_thread_transport_does_not_warn(self):
-        from infi.blocking import rpc
-        from infi.blocking.worker_process import get_rpc
-        with mprpc_hidden():
-            with captured_warnings() as warnings_logged:
-                transport = get_rpc(False)
-        self.assertIs(transport, rpc)
-        self.assertEqual(warnings_logged, [])
-
-    def test_gevent_transport_wins_when_mprpc_is_present(self):
-        try:
-            from infi.blocking import gevent_rpc
-        except ImportError:
-            raise unittest.SkipTest("mprpc is not installed")
-        from infi.blocking.worker_process import get_rpc
-        with captured_warnings() as warnings_logged:
-            transport = get_rpc(True)
-        self.assertIs(transport, gevent_rpc)
-        self.assertTrue(transport.GEVENT_FRIENDLY)
-        self.assertEqual(warnings_logged, [])
-
-    def test_worker_records_the_transport_it_resolved(self):
-        # why: the child calls get_rpc() again in a fresh interpreter. If the parent falls back
-        # and still tells the child True, the two ends speak different protocols.
-        from infi.blocking.worker import Worker
-        with mprpc_hidden():
-            worker = Worker(FakeServer(), '/tmp', gevent_friendly=True)
-        self.assertFalse(worker.gevent_friendly)
-
-
-class PatchGeventTestCase(unittest.TestCase):
-    def test_worker_patches_gevent_on_its_main_thread(self):
-        try:
-            import gevent  # noqa
-        except ImportError:
-            raise unittest.SkipTest("gevent is not installed")
-        from infi.blocking import server_context, tempdir_context, worker_context
-        patch_kwargs = dict(subprocess=False, os=False, signal=False)
-        with server_context() as server:
+    def test_worker_patches_gevent_before_accepting_calls(self):
+        with server_context(gevent_friendly=True) as server:
             with tempdir_context() as tempdir:
-                with worker_context(server, tempdir, patch_gevent=patch_kwargs) as worker:
-                    self.assertEqual(worker.run(hello_world, (), {}, timeout=60), 'hello world')
+                with worker_context(
+                    server,
+                    tempdir,
+                    gevent_friendly=True,
+                    patch_gevent=WORKER_GEVENT_PATCH,
+                ) as worker:
+                    self.assertTrue(worker.run(gevent_is_patched))
+                    self.assertEqual(worker.run(echo, args=("value",)), "value")
+
+    def test_worker_starts_from_a_gevent_monkey_patched_process(self):
+        with server_context(gevent_friendly=True) as server:
+            with tempdir_context() as tempdir:
+                with worker_context(
+                    server,
+                    tempdir,
+                    gevent_friendly=True,
+                    patch_gevent=WORKER_GEVENT_PATCH,
+                ) as worker:
+                    self.assertEqual(
+                        worker.run(run_nested_worker_after_gevent_patch, timeout=15),
+                        "nested",
+                    )
+
+    @unittest.skipIf(os.name == "nt", "gevent child watchers are Unix-specific")
+    def test_gevent_subprocess_uses_the_worker_default_loop(self):
+        with server_context(gevent_friendly=True) as server:
+            with tempdir_context() as tempdir:
+                with worker_context(
+                    server,
+                    tempdir,
+                    gevent_friendly=True,
+                    patch_gevent=WORKER_GEVENT_PATCH,
+                ) as worker:
+                    self.assertEqual(
+                        worker.run(run_gevent_subprocess, timeout=15),
+                        (0, b"child-ok"),
+                    )
+
+
+class SecretLoggingTestCase(unittest.TestCase):
+    def test_worker_does_not_log_call_arguments(self):
+        secret = "credentials-store-pin"
+        worker = Worker.__new__(Worker)
+        worker._id = "test-worker"
+        worker.timeout_exceptions = ()
+
+        class Child(object):
+            def call(self, method, *args):
+                return pickle.dumps(
+                    {"code": "success", "result": None},
+                    protocol=pickle.HIGHEST_PROTOCOL,
+                )
+
+        @contextlib.contextmanager
+        def client_context(timeout):
+            yield Child()
+
+        worker.client_context = client_context
+
+        with self.assertLogs("infi.blocking.worker", level="DEBUG") as captured:
+            worker.run(echo, args=(secret,))
+
+        self.assertNotIn(secret, "\n".join(captured.output))
+
+    def test_child_rpc_does_not_log_call_arguments_or_results(self):
+        secret = "credentials-store-pin"
+        server = ChildServerMixin()
+
+        with self.assertLogs("infi.blocking.rpc", level="DEBUG") as captured:
+            response = server.run_func(
+                pickle.dumps(echo),
+                pickle.dumps((secret,)),
+                pickle.dumps({}),
+            )
+
+        self.assertEqual(pickle.loads(response)["result"], secret)
+        self.assertNotIn(secret, "\n".join(captured.output))
+
+
+class EchoServer(Server):
+    allowed_methods = frozenset(("echo", "slow_echo"))
+
+    def echo(self, value):
+        return value
+
+    def slow_echo(self, value, delay):
+        time.sleep(delay)
+        return value
+
+
+class TransportTestCase(unittest.TestCase):
+    def setUp(self):
+        self.server = EchoServer()
+        self.server.start()
+
+    def tearDown(self):
+        self.server.ensure_stopped(timeout=1)
+
+    def test_authenticated_call(self):
+        client = Client(self.server.get_port(), self.server.get_authkey(), timeout=1)
+        self.assertEqual(client.call("echo", {"value": 42}), {"value": 42})
+
+    def test_rejects_an_invalid_authkey(self):
+        client = Client(self.server.get_port(), os.urandom(32), timeout=1)
+        with self.assertLogs("infi.blocking.transport", level="WARNING"):
+            with self.assertRaises(AuthenticationError):
+                client.call("echo", "value")
+
+    def test_rejects_a_method_that_is_not_explicitly_allowed(self):
+        client = Client(self.server.get_port(), self.server.get_authkey(), timeout=1)
+        with self.assertLogs("infi.blocking.transport", level="ERROR"):
+            with self.assertRaises(RemoteCallError):
+                client.call("get_authkey")
+
+    def test_gevent_client_yields_while_waiting_for_a_response(self):
+        heartbeat = []
+        gevent.spawn_later(0.02, heartbeat.append, True)
+        client = GeventClient(self.server.get_port(), self.server.get_authkey(), timeout=1)
+
+        self.assertEqual(client.call("slow_echo", "value", 0.1), "value")
+        self.assertEqual(heartbeat, [True])
