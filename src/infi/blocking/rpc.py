@@ -1,89 +1,100 @@
-import threading
+import functools
+import logging
 import pickle
 import sys
-import logging
-import msgpackrpc
+import time
+
 import tblib
-import uuid
-import functools
+
+from .transport import Client as TransportClient
+from .transport import Server as TransportServer
+from .transport import timeout_exceptions
+from .background import make_thread_runner
 
 
 logger = logging.getLogger(__name__)
 
-GEVENT_FRIENDLY = False
+make_background_runner = make_thread_runner
 
-class Base(object):
-    def __init__(self):
-        self._server = msgpackrpc.Server(self)
-        self._blocking_thread = None
-        self._id = str(uuid.uuid1())
 
-    def start(self):
-        self._server.listen(msgpackrpc.Address("127.0.0.1", 0))
-        self._blocking_thread = threading.Thread(target=self._server.start)
-        self._blocking_thread.start()
-        logger.debug("server {} started".format(self._id))
-
-    def join(self, timeout=None):
-        self._blocking_thread.join(timeout)
-
-    def ensure_stopped(self, timeout=None):
-        self._server.stop()
-        self._blocking_thread.join(timeout)
-        logger.debug("server {} stopped".format(self._id))
-
-    def get_port(self):
-        return list(self._server._listeners[0]._mp_server._sockets.values())[0].getsockname()[1]
-
-    def get_id(self):
-        return self._id
+class Base(TransportServer):
+    pass
 
 
 class ServerMixin(object):
-    def wait_for_worker(self, timeout=None):
-        self._client_ack_event.wait(timeout)
-        assert self._client_ack_event.is_set()
+    def wait_for_worker(self, timeout=None, worker=None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while self._client_port is None:
+            if worker is not None and not worker.is_running():
+                raise worker.get_startup_error()
+            if deadline is not None and time.monotonic() >= deadline:
+                from .worker import Timeout
+                raise Timeout("worker did not start before the timeout")
+            self._sleep(0.01)
 
-    def ack(self, client_port):
+    def _sleep(self, seconds):
+        time.sleep(seconds)
+
+    def ack(self, client_port, client_authkey):
         logger.debug("server {} got ack".format(self._id))
         self._client_port = client_port
-        self._client_ack_event.set()
+        self._client_authkey = client_authkey
 
     def log(self, log_record):
         try:
             record = pickle.loads(log_record)
             if record.exc_info:
-                record.exc_info = (record.exc_info[0], record.exc_info[1], tblib.Traceback(record.exc_info[2].as_traceback()))
+                record.exc_info = (
+                    record.exc_info[0],
+                    record.exc_info[1],
+                    record.exc_info[2].as_traceback(),
+                )
             logging.getLogger(record.name).handle(record)
-        except:
-            pass
+        except Exception as error:
+            logger.error(
+                "failed to handle a worker log record: %s",
+                "{}.{}".format(error.__class__.__module__, error.__class__.__name__),
+                exc_info=False,
+            )
 
     def get_child_port(self):
         return self._client_port
 
+    def get_child_authkey(self):
+        return self._client_authkey
+
 
 class Server(Base, ServerMixin):
+    allowed_methods = frozenset(("ack",))
+
     def __init__(self):
         super(Server, self).__init__()
-        self._client_ack_event = threading.Event()
         self._client_port = None
+        self._client_authkey = None
+
+
+class LoggingServer(Base, ServerMixin):
+    allowed_methods = frozenset(("log",))
 
 
 def rpc_result(func):
-    from infi.traceback import traceback_decorator
-    @traceback_decorator
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         try:
             result = dict(code='success', result=func(*args, **kwargs))
-        except:
-            logger.exception("Exception in child rpc_result")
+        except BaseException:
             _type, value, _tb = sys.exc_info()
+            logger.error(
+                "child RPC callable failed with %s",
+                "{}.{}".format(_type.__module__, _type.__name__),
+                exc_info=False,
+            )
             exc_info = (_type, value, tblib.Traceback(_tb))
             result = dict(code='error', result=exc_info)
-        logger.debug("returning {!r} for".format(result))
-        return pickle.dumps(result)
+        logger.debug("returning child RPC result with status %s", result["code"])
+        return pickle.dumps(result, protocol=pickle.HIGHEST_PROTOCOL)
     return wrapper
+
 
 class ChildServerMixin(object):
     @rpc_result
@@ -93,7 +104,7 @@ class ChildServerMixin(object):
         args = pickle.loads(args)
         kwargs = pickle.loads(kwargs)
         method = getattr(instance, method_name)
-        logger.debug("running {!r} {!r} {!r}".format(method, args, kwargs))
+        logger.debug("running child method %s", method_name)
         return method(*args, **kwargs)
 
     @rpc_result
@@ -101,26 +112,20 @@ class ChildServerMixin(object):
         target = pickle.loads(target)
         args = pickle.loads(args)
         kwargs = pickle.loads(kwargs)
-        logger.debug("running {!r} {!r} {!r}".format(target, args, kwargs))
+        logger.debug(
+            "running child function %s",
+            getattr(target, "__qualname__", target.__class__.__name__),
+        )
         return target(*args, **kwargs)
 
     def shutdown(self):
         logger.debug('child server {!r} shutting down'.format(self.get_id()))
-        self._server.close()
-        self._server.stop()
+        self.request_stop(graceful=True)
 
 
 class ChildServer(Base, ChildServerMixin):
+    allowed_methods = frozenset(("run_method", "run_func", "shutdown"))
+
+
+class Client(TransportClient):
     pass
-
-
-class Client(msgpackrpc.Client):
-    def __init__(self, port, timeout=None):
-        super(Client, self).__init__(msgpackrpc.Address("127.0.0.1", port), timeout=timeout)
-        self._port = port
-
-    def get_port(self):
-        return self._port
-
-
-timeout_exceptions = (msgpackrpc.error.TimeoutError, )

@@ -2,8 +2,10 @@ import os
 import functools
 import contextlib
 import logging
+import importlib.util
 
-from .worker import Timeout
+from .background import GeventCompatibilityError, validate_thread_transport
+from .worker import Timeout, WorkerStartError
 
 __import__("pkg_resources").declare_namespace(__name__)
 
@@ -24,8 +26,12 @@ def tempdir_context():
 
 @contextlib.contextmanager
 def server_context(gevent_friendly=False):
-    from .worker_process import get_rpc
-    server = get_rpc(gevent_friendly).Server()
+    if gevent_friendly:
+        from .gevent_rpc import Server
+    else:
+        validate_thread_transport()
+        from .rpc import Server
+    server = Server()
     server.start()
     try:
         yield server
@@ -35,19 +41,22 @@ def server_context(gevent_friendly=False):
 
 @contextlib.contextmanager
 def worker_context(server, tempdir, timeout=10, gevent_friendly=False, patch_gevent=None):
-    """Start a worker process and shut it down when the block ends.
-
-    Set patch_gevent to a dict of gevent.monkey.patch_all keyword arguments to make the
-    worker patch gevent on its main thread before it accepts work. Leave it as None if
-    the worker must not use gevent.
-    """
+    """Start a worker and optionally patch gevent on its main thread."""
     from .worker import Worker, Timeout
-    worker = Worker(server, tempdir, gevent_friendly=gevent_friendly, patch_gevent=patch_gevent)
-    worker.start()
+    worker = Worker(
+        server,
+        tempdir,
+        gevent_friendly=gevent_friendly,
+        patch_gevent=patch_gevent,
+    )
     try:
-        server.wait_for_worker(timeout)
+        worker.start()
+        server.wait_for_worker(timeout, worker=worker)
         logger.debug("ack received from worker {}, it is ready".format(worker.get_id()))
         yield worker
+    except WorkerStartError:
+        logger.debug("worker {} exited before it became ready".format(worker.get_id()))
+        raise
     except Timeout:
         logger.debug("worker {} timed out, will not shut down properly".format(worker.get_id()))
         raise
@@ -83,15 +92,18 @@ def blocking_context(gevent_friendly=None):
 def make_blocking(func, timeout=15, gevent_friendly=None):
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
-        with blocking_context(gevent_friendly=gevent_friendly) as server_and_worker:
-            return server_and_worker[1].run(func, args, kwargs, timeout=timeout)
+        try:
+            with blocking_context(gevent_friendly=gevent_friendly) as server_and_worker:
+                return server_and_worker[1].run(func, args, kwargs, timeout=timeout)
+        except BaseException:
+            args = ()
+            kwargs = {}
+            raise
     return wrapper
 
 
 def can_use_gevent_rpc():
     try:
-        from . import gevent_rpc
-        gevent_rpc
-    except ImportError:
+        return importlib.util.find_spec("gevent") is not None
+    except (ImportError, ValueError):
         return False
-    return True
