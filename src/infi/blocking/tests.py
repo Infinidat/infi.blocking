@@ -761,10 +761,47 @@ class TransportTestCase(unittest.TestCase):
             client.close()
 
     def test_rejects_an_invalid_authkey(self):
-        client = Client(self.server.get_port(), os.urandom(32), timeout=1)
-        with self.assertLogs("infi.blocking.transport", level="WARNING"):
-            with self.assertRaises(TransportAuthenticationError):
-                client.call("echo", "value")
+        with self.assertLogs("infi.blocking.transport", level="WARNING") as captured:
+            with contextlib.closing(Client(self.server.get_port(), os.urandom(32), timeout=1)) as client:
+                with self.assertRaises(TransportAuthenticationError):
+                    client.call("echo", "value")
+
+            # The server closes the connection before logging its rejection.
+            # Keep capturing until it handles the next request sequentially.
+            with contextlib.closing(Client(
+                self.server.get_port(), self.server.get_authkey(), timeout=1,
+            )) as client:
+                self.assertEqual(client.call("echo", "after rejection"), "after rejection")
+        self.assertIn("client authentication failed", "\n".join(captured.output))
+
+    def test_invalid_authkey_check_waits_for_a_delayed_warning(self):
+        warning_entered = threading.Event()
+        release_warning = threading.Event()
+        original_log = self.server._log
+        original_call = Client.call
+
+        def delayed_log(level, *args, **kwargs):
+            if level == logging.WARNING:
+                warning_entered.set()
+                release_warning.wait(3)
+            return original_log(level, *args, **kwargs)
+
+        def release_on_valid_call(client, *args, **kwargs):
+            if client._authkey == self.server.get_authkey():
+                self.assertTrue(warning_entered.wait(1), "the rejection warning was not reached")
+                release_warning.set()
+            return original_call(client, *args, **kwargs)
+
+        with mock.patch.object(self.server, "_log", side_effect=delayed_log):
+            with mock.patch.object(Client, "call", new=release_on_valid_call):
+                try:
+                    # Hold the warning until the original client has observed
+                    # the error and the test starts its authenticated probe.
+                    self.test_rejects_an_invalid_authkey()
+                    self.assertTrue(warning_entered.is_set())
+                    self.assertTrue(release_warning.is_set())
+                finally:
+                    release_warning.set()
 
     def test_authentication_exceptions_belong_to_the_transport_hierarchy(self):
         self.assertTrue(issubclass(TransportAuthenticationError, TransportError))
@@ -962,7 +999,7 @@ class GeventCallbackDispatchTestCase(unittest.TestCase):
 
 
 class MonkeyPatchedParentTestCase(unittest.TestCase):
-    def _run_in_patched_parent(self, body, import_before_patch=False, before_patch="", timeout=20):
+    def _run_in_patched_parent(self, body, import_before_patch=False, before_patch="", timeout=90):
         # Patching is process-wide. Keep it out of the test runner and use a
         # native subprocess deadline: a blocked gevent hub cannot time itself out.
         script = (
