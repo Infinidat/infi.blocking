@@ -1,67 +1,91 @@
-import logging
-import socket
-import mprpc
-import gevent
-import gevent.server
-import gevent.event
-import msgpackrpc
-import uuid
-from infi.blocking import rpc
+import sys
 
-logger = logging.getLogger(__name__)
+import gevent  # noqa: F401 - importing this module verifies the optional extra
 
-GEVENT_FRIENDLY = True
-
-class Base(mprpc.RPCServer):
-    def __init__(self):
-        super(Base, self).__init__()
-        self._server = gevent.server.StreamServer(('127.0.0.1', 0), self)
-        self._id = str(uuid.uuid1())
-
-    def start(self):
-        self._server.start()
-        logger.debug("{} {} started".format(self.__class__.__name__, self._id))
-
-    def join(self, timeout=None):
-        self._server._stop_event.wait(timeout)
-
-    def ensure_stopped(self, timeout=None):
-        self._server.stop(timeout)
-        logger.debug("{} {} stopped".format(self.__class__.__name__, self._id))
-
-    def get_port(self):
-        return self._server.socket.getsockname()[1]
-
-    def get_id(self):
-        return self._id
-
-    def _run(self, *args, **kwargs):
-        try:
-            logger.debug("{} {} got args={!r}, kwargs={!r}".format(self.__class__.__name__, self._id, args, kwargs))
-            super(Base, self)._run(*args, **kwargs)
-        except socket.error:
-            pass
-        except:
-            logger.exception("unhandled exception")
+from .background import GeventHubDispatcher, make_gevent_thread_pool_runner
+from .rpc import ChildServer, LoggingServer as StandardLoggingServer
+from .rpc import Server as StandardServer, timeout_exceptions
+from .transport import Client as TransportClient
+from .transport import TransportTimeout, _clear_exception_frames, _deadline, _remaining
 
 
-class Server(Base, rpc.ServerMixin):
-    def __init__(self):
-        super(Server, self).__init__()
-        self._client_ack_event = gevent.event.Event()
-        self._client_port = None
+make_background_runner = make_gevent_thread_pool_runner
 
 
-class ChildServer(Base, rpc.ChildServerMixin):
+class _ParentServerMixin(object):
+    background_runner_factory = staticmethod(make_gevent_thread_pool_runner)
+
+    def __init__(self, *args, **kwargs):
+        self._dispatcher = GeventHubDispatcher()
+        super().__init__(*args, **kwargs)
+
+    def _dispatch(self, method_name, args):
+        # Native threads only perform I/O. ACK/log handlers, including any
+        # application logging handlers they invoke, belong to the owning hub.
+        return self._dispatcher.call(super()._dispatch, method_name, args)
+
+    def _log(self, level, message, *args, **kwargs):
+        return self._dispatcher.call(super()._log, level, message, *args, **kwargs)
+
+    def _sleep(self, seconds):
+        gevent.sleep(seconds)
+
+
+class Server(_ParentServerMixin, StandardServer):
     pass
 
 
-class Client(mprpc.RPCClient):
-    def __init__(self, port, timeout=None):
-        super(Client, self).__init__("127.0.0.1", port, timeout=timeout)
-        self._port = port
+class LoggingServer(_ParentServerMixin, StandardLoggingServer):
+    pass
 
-    def get_port(self):
-        return self._port
 
-timeout_exceptions = (msgpackrpc.error.TimeoutError, gevent.Timeout, socket.timeout, IOError)
+class Client(TransportClient):
+    def __init__(self, *args, **kwargs):
+        from gevent.lock import Semaphore
+
+        super().__init__(*args, **kwargs)
+        # A native logging RLock is reentrant for all greenlets on one thread.
+        # A persistent connection cannot interleave their requests/responses.
+        self._call_lock = Semaphore(1)
+
+    def call(self, method_name, *args):
+        # The transport uses original socket I/O and waiting primitives.
+        # Running the complete call in the hub thread pool keeps the caller
+        # cooperative regardless of the application's monkey-patching.
+        acquired = False
+        job = None
+        try:
+            deadline = _deadline(self._timeout)
+            acquired = self._call_lock.acquire(timeout=_remaining(deadline))
+            if not acquired:
+                raise TransportTimeout("RPC client is busy before the call deadline")
+            job = gevent.get_hub().threadpool.spawn(
+                _call_in_thread,
+                self, method_name, deadline, *args,
+            )
+            # A cancelled caller does not stop its native I/O task. Release the
+            # connection only when that task finishes, on the owning hub.
+            job.rawlink(lambda completed: self._call_lock.release())
+            succeeded, result, traceback = job.get()
+            if not succeeded:
+                raise result.with_traceback(traceback)
+            return result
+        except BaseException as error:
+            _clear_exception_frames(error)
+            raise
+        finally:
+            args = ()
+            if acquired and job is None:
+                self._call_lock.release()
+            # A cancelled caller's traceback must not retain a future that can
+            # later contain a successful (potentially sensitive) RPC result.
+            job = None
+
+
+def _call_in_thread(client, method_name, deadline, *args):
+    try:
+        return True, client._call_with_deadline(method_name, args, deadline), None
+    except BaseException as error:
+        return False, error, sys.exc_info()[2]
+    finally:
+        args = ()

@@ -18,15 +18,20 @@ SETUP_INFO = dict(
         "Operating System :: OS Independent",
         "Programming Language :: Python",
         "Programming Language :: Python :: 3",
+        "Programming Language :: Python :: 3 :: Only",
+        "Programming Language :: Python :: 3.11",
+        "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
+        "Programming Language :: Python :: 3.14",
         "Topic :: Software Development :: Libraries :: Python Modules",
     ],
 
-    python_requires = '>=3.6',
-
     install_requires = ${project:install_requires},
     extras_require = {
-        'gevent_rpc': ['mprpc']
+        'gevent': ['gevent'],
+        'gevent_rpc': ['gevent'],
     },
+    python_requires = '>=3.11',
     namespace_packages = ${project:namespace_packages},
 
     package_dir = {'': 'src'},
@@ -51,4 +56,3 @@ def setup():
 
 if __name__ == '__main__':
     setup()
-
